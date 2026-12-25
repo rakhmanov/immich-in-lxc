@@ -213,7 +213,7 @@ install_build_dependency () {
     # Base utilities
     apt-get install --no-install-recommends -y \
         curl git python3-venv python3-dev unzip \
-        wget jq cpanminus
+        wget jq cpanminus nasm
 
     ## Install common build components
     apt-get install --no-install-recommends -y \
@@ -311,20 +311,29 @@ install_build_dependency () {
 # -------------------
 
 install_ffmpeg () {
-    # Don't install ffmpeg over and over again
-    if ! command -v ffmpeg &> /dev/null; then
-        export SKIP_CONFIRM=true
-        curl https://repo.jellyfin.org/install-debuntu.sh | sed '/apt install --yes jellyfin/,$d' | bash
-        unset $SKIP_CONFIRM
-        # Installation
-        apt install -y jellyfin-ffmpeg7
-        # Link to common location
-        ln -s /usr/lib/jellyfin-ffmpeg/ffmpeg  /usr/bin/ffmpeg
-        ln -s /usr/lib/jellyfin-ffmpeg/ffprobe  /usr/bin/ffprobe
+    # base-images pins the jellyfin-ffmpeg major each Immich release is built
+    # against (v3: 7.x, v4: 8.x). Install that major, replacing an older one.
+    local major package
+    major=$(jq -r '.version | split(".")[0]' "$BASE_IMG_REPO_DIR/server/packages/ffmpeg.json")
+    [[ "$major" =~ ^[0-9]+$ ]] || { echo "Cannot read the ffmpeg version from base-images" >&2; exit 1; }
+    package="jellyfin-ffmpeg$major"
+
+    if dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q '^install ok installed$'; then
+        echo "Skipping ffmpeg installation, $package is already installed"
     else
-        echo "Skipping ffmpeg installation, because it is already installed"
+        if ! apt-cache show "$package" >/dev/null 2>&1; then
+            export SKIP_CONFIRM=true
+            curl https://repo.jellyfin.org/install-debuntu.sh | sed '/apt install --yes jellyfin/,$d' | bash
+            unset SKIP_CONFIRM
+        fi
+        # All majors install to /usr/lib/jellyfin-ffmpeg and conflict, so apt
+        # removes the previous one in the same transaction.
+        apt-get install -y "$package"
     fi
 
+    # Link to common location
+    ln -sfn /usr/lib/jellyfin-ffmpeg/ffmpeg  /usr/bin/ffmpeg
+    ln -sfn /usr/lib/jellyfin-ffmpeg/ffprobe /usr/bin/ffprobe
 }
 
 
@@ -667,6 +676,101 @@ build_libjxl () {
 
 
 # -------------------
+# Build jpegli (libjpeg replacement)
+# -------------------
+# libjxl stopped shipping jpegli; base-images now builds it from its own
+# repository. Older base-images refs have no jpegli.json and still get it from
+# build_libjxl.
+
+build_jpegli () {
+    (
+    set -e
+    local sources="$BASE_IMG_REPO_DIR/server/sources"
+    if [ ! -f "$sources/jpegli.json" ]; then
+        echo "This base-images ref builds jpegli as part of libjxl, skipping"
+        exit 0
+    fi
+
+    SOURCE=$SOURCE_DIR/jpegli
+    safe_git_checkout https://github.com/google/jpegli.git "$SOURCE" "$(jq -cr '.revision' "$sources/jpegli.json")"
+    cd "$SOURCE"
+    # The checkout belongs to $RUN_USER; git refuses to touch it as root.
+    su "$RUN_USER" -s /bin/bash -c "
+        set -e
+        cd '$SOURCE'
+        git submodule update --init --depth 1 --recommend-shallow third_party/libjpeg-turbo
+        git apply '$sources'/jpegli-patches/*.patch
+    "
+
+    rm -rf build && mkdir build && cd build
+    cmake \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_TESTING=OFF \
+        -DJPEGLI_ENABLE_DOXYGEN=OFF \
+        -DJPEGLI_ENABLE_MANPAGES=OFF \
+        -DJPEGLI_ENABLE_BENCHMARK=OFF \
+        -DJPEGLI_ENABLE_TOOLS=OFF \
+        -DJPEGLI_ENABLE_DEVTOOLS=OFF \
+        -DJPEGLI_ENABLE_FUZZERS=OFF \
+        -DJPEGLI_ENABLE_JNI=OFF \
+        -DJPEGLI_ENABLE_OPENEXR=OFF \
+        -DJPEGLI_ENABLE_SJPEG=OFF \
+        -DJPEGLI_ENABLE_SKCMS=OFF \
+        -DJPEGLI_FORCE_SYSTEM_HWY=ON \
+        -DJPEGLI_FORCE_SYSTEM_LCMS2=ON \
+        -DJPEGLI_ENABLE_JPEGLI_LIBJPEG=ON \
+        -DJPEGLI_INSTALL_JPEGLI_LIBJPEG=ON \
+        -DJPEGLI_LIBJPEG_LIBRARY_SOVERSION="${JPEGLI_LIBJPEG_LIBRARY_SOVERSION}" \
+        -DJPEGLI_LIBJPEG_LIBRARY_VERSION="${JPEGLI_LIBJPEG_LIBRARY_VERSION}" \
+        -DLIBJPEG_TURBO_VERSION_NUMBER=2001005 \
+        ..
+    echo "Building jpegli using $(nproc) threads"
+    cmake --build . -- -j"$(nproc)"
+    cmake --install .
+    ldconfig /usr/local/lib
+    remove_build_folder "$SOURCE"
+    )
+}
+
+
+# -------------------
+# Build libultrahdr (HDR gain maps, Immich >= v4)
+# -------------------
+
+build_libultrahdr () {
+    (
+    set -e
+    local sources="$BASE_IMG_REPO_DIR/server/sources"
+    if [ ! -f "$sources/libultrahdr.json" ]; then
+        echo "This base-images ref does not use libultrahdr, skipping"
+        exit 0
+    fi
+
+    SOURCE=$SOURCE_DIR/libultrahdr
+    safe_git_checkout https://github.com/google/libultrahdr.git "$SOURCE" "$(jq -cr '.revision' "$sources/libultrahdr.json")"
+    cd "$SOURCE"
+    rm -rf build && mkdir build && cd build
+    cmake \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DUHDR_BUILD_EXAMPLES=OFF \
+        -DUHDR_BUILD_TESTS=OFF \
+        -DUHDR_BUILD_BENCHMARK=OFF \
+        -DUHDR_BUILD_FUZZERS=OFF \
+        -DUHDR_BUILD_JAVA=OFF \
+        -DUHDR_ENABLE_HEIF=OFF \
+        -DUHDR_MAX_DIMENSION=65500 \
+        ..
+    echo "Building libultrahdr using $(nproc) threads"
+    cmake --build . -- -j"$(nproc)"
+    cmake --install .
+    rm -f /usr/local/lib/libuhdr.a
+    ldconfig /usr/local/lib
+    remove_build_folder "$SOURCE"
+    )
+}
+
+
+# -------------------
 # Build libheif
 # -------------------
 
@@ -977,6 +1081,8 @@ main() {
     setup_folders
     change_locale
     build_libjxl
+    build_jpegli
+    build_libultrahdr
     build_libheif
     build_libraw
     build_mimalloc

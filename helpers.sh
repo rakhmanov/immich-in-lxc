@@ -79,6 +79,22 @@ service_start()   { service_action start   "$1"; }
 service_restart() { service_action restart "$1"; }
 
 # -------------------------
+# Retry a download step, so a short DNS or network failure does not abort an
+# upgrade while the services are stopped.
+# -------------------------
+retry() {
+  local attempt
+  for attempt in 1 2 3 4; do
+    "$@" && return 0
+    [[ "$attempt" -lt 4 ]] || break
+    echo "⚠️  Attempt $attempt failed: $* — retrying in 15 s" >&2
+    sleep 15
+  done
+  echo "❌ Failed after $attempt attempts: $*" >&2
+  return 1
+}
+
+# -------------------------
 # Environment-file helpers
 # -------------------------
 shell_env_escape() {

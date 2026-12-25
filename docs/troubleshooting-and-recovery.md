@@ -99,6 +99,14 @@ DB_VECTOR_EXTENSION=vectorchord
 
 Back up PostgreSQL before making the change. Very old Immich versions may need an intermediate upgrade supported by Immich rather than a direct jump to the current tag; consult the release notes for every skipped breaking release.
 
+## Upgrading to Immich v4
+
+Immich v4 replaced Sharp with its own Rust addon, `@immich/native-core`. Run `pre-install.sh` before `install.sh`: v4 needs libvips 8.19, jpegli, libultrahdr, and jellyfin-ffmpeg 8, none of which an older `pre-install.sh` provides. `install.sh` then installs the Node.js version from Immich's `.nvmrc` through nvm and the pinned Rust toolchain through rustup, builds the addon, and fails if it does not load the libraries in `/usr/local/lib`.
+
+VectorChord 0.4 or newer is required. PostgreSQL 17 keeps working; moving to 19 is optional in v4.
+
+If downloads fail intermittently during the build, check whether your LAN DNS server rate-limits clients. AdGuard Home defaults to 20 queries per second per /24, which a build exceeds easily.
+
 ## `immich-web` crash-loops with SIGSEGV after upgrading to v3.2.0 or newer
 
 Symptom: after an upgrade the build finishes, but `immich-web` exits immediately with `code=killed, status=11/SEGV` and `systemctl` shows a growing restart counter. `node -e "require('sharp')"` as the `immich` user prints `Segmentation fault`.

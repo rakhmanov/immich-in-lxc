@@ -256,12 +256,78 @@ disable_tools = [
   "java",
   "node",
   "pnpm",
+  "rust",
+  "conda:nasm",
   "opentofu",
   "terragrunt",
+  "restic",
   "github:jellyfin/jellyfin-ffmpeg"
 ]
 EOF
 
+}
+
+# -------------------
+# Switch to the Node.js version the Immich release pins
+# -------------------
+use_pinned_node () {
+    local version
+    [ -f "$INSTALL_DIR_src/.nvmrc" ] || return 0
+    version=$(tr -d '[:space:]' < "$INSTALL_DIR_src/.nvmrc")
+
+    if [ "$(node -v)" != "v${version#v}" ]; then
+        if [ ! -s "$HOME/.nvm/nvm.sh" ]; then
+            echo "Immich $REPO_TAG pins Node.js $version, found $(node -v) (not managed by nvm); continuing with it"
+            return 0
+        fi
+        # nvm is not written for `set -eu`.
+        set +eu
+        . "$HOME/.nvm/nvm.sh"
+        NVM_NODEJS_ORG_MIRROR=$PROXY_NPM_DIST nvm install "$version"
+        # start.sh loads whatever nvm's default alias points at.
+        nvm alias default "$version"
+        nvm use "$version"
+        set -eu
+        [ "$(node -v)" = "v${version#v}" ] || { echo "Could not switch to Node.js $version" >&2; return 1; }
+    fi
+    command -v corepack >/dev/null || npm install -g corepack@latest
+    corepack enable pnpm
+    echo "Using Node.js $(node -v) for Immich $REPO_TAG"
+}
+
+# -------------------
+# Build @immich/native-core (Immich >= v4)
+# -------------------
+# Immich v4 replaced Sharp with its own Rust addon, linked against the system
+# libvips (>= 8.19). It must exist before the server is built and deployed.
+build_native_core () {
+    [ -f "$INSTALL_DIR_src/native/Cargo.toml" ] || return 0
+
+    local rust_version
+    rust_version=$(sed -nE 's/^rust = (\{ *version = )?"([0-9.]+)".*/\2/p' "$INSTALL_DIR_src/mise.toml" | head -n 1)
+    [ -n "$rust_version" ] || { echo "Cannot read the Rust version from mise.toml" >&2; return 1; }
+
+    export PATH="$HOME/.cargo/bin:$PATH"
+    if ! command -v rustup >/dev/null; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+    fi
+    retry rustup toolchain install "$rust_version" --profile minimal
+
+    (
+        cd "$INSTALL_DIR_src"
+        export RUSTUP_TOOLCHAIN="$rust_version"
+        export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+        corepack pnpm --filter @immich/native-core build
+        # Several GB, and only useful for incremental builds.
+        rm -rf native/target
+    )
+}
+
+# Fail the install now, rather than crash-looping the service later.
+verify_native_core () {
+    [ -f "$INSTALL_DIR_src/native/Cargo.toml" ] || return 0
+    IMMICH_APP_DIR="$INSTALL_DIR_app" node "$SCRIPT_DIR/tests/verify-native-core.mjs"
 }
 
 # -------------------
@@ -339,8 +405,10 @@ install_immich_web_server_pnpm () {
     fi
 
     # Install dependencies
-    corepack pnpm install --frozen-lockfile
+    retry corepack pnpm install --frozen-lockfile
     echo "pnpm version selected from package.json: $(corepack pnpm -v)"
+
+    build_native_core
 
     # Immich v3 added @immich/plugin-sdk as a server build dependency.
     if [ -f "packages/plugin-sdk/package.json" ]; then
@@ -360,6 +428,7 @@ install_immich_web_server_pnpm () {
     # mutate the deployed v3 lockfile: its injected workspace dependency
     # snapshots are not valid standalone `pnpm add` resolver input.
     build_sharp_from_source
+    verify_native_core
 
     # Build and deploy the CLI.
     corepack pnpm --filter @immich/sdk --filter @immich/cli build
@@ -380,7 +449,7 @@ install_immich_web_server_pnpm () {
 
     if [ -d "packages/plugin-core" ]; then
         mise trust --all --yes
-        mise //:plugins
+        retry mise //:plugins
 
         mkdir -p "$INSTALL_DIR_app/plugins/immich-plugin-core/dist"
         cp -a ./packages/plugin-core/dist/. "$INSTALL_DIR_app/plugins/immich-plugin-core/dist/"
@@ -481,7 +550,7 @@ install_immich_machine_learning () {
         *)        extra=cpu ;;
     esac
 
-    uv sync --frozen --extra "$extra" --no-dev --no-editable --no-install-project --compile-bytecode --active
+    retry uv sync --frozen --extra "$extra" --no-dev --no-editable --no-install-project --compile-bytecode --active
 
     if [ "$isCUDA" = "rocm" ]; then
         # https://rocm.docs.amd.com/projects/radeon/en/latest/docs/install/native_linux/install-onnx.html
@@ -686,6 +755,7 @@ main() {
     clean_previous_build
     create_folders
     safe_git_checkout "$REPO_URL" "$INSTALL_DIR_src" "$REPO_TAG"
+    use_pinned_node
     mise_local_override
     git_patch
     install_immich_web_server_pnpm

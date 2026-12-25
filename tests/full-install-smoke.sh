@@ -70,6 +70,8 @@ cd "$SNAPSHOT_DIR"
 export RUN_USER USER_PASSWORD DB_PASSWORD
 export THIS_REPO_URL="file://$SNAPSHOT_DIR"
 export THIS_REPO_REF="$TEST_BRANCH"
+# .env does not exist yet, so tell pre-install.sh which release's media stack to build.
+export REPO_TAG="${TEST_REPO_TAG:-$(sed -n 's/^REPO_TAG=//p' example.env)}"
 ./pre-install.sh
 
 # install.sh deliberately asks before replacing app/. Feed only that explicit
@@ -95,25 +97,24 @@ fi
 systemctl daemon-reload
 systemctl start immich-ml.service immich-web.service
 
-echo "Verifying the native libvips/libraw media stack used by Sharp..."
+echo "Verifying the native libvips/libraw media stack..."
 dng_coder=$(find /usr/local/lib -path '*/ImageMagick-*/modules-*/coders/dng.so' -print -quit)
 test -n "$dng_coder"
 ldd "$dng_coder" | grep -q '/usr/local/lib/libraw_r.so'
 
-sharp_addon=$(find "$RUN_USER_HOME/app/node_modules" \
-    -path '*sharp*/src/build/Release/sharp-linux-x64*.node' -print -quit)
-test -n "$sharp_addon"
-ldd "$sharp_addon" | grep -q '/usr/local/lib/libvips-cpp.so'
-ldd "$sharp_addon" | grep -q '/usr/local/lib/libraw_r.so'
-
-runuser -u "$RUN_USER" -- bash -s -- "$RUN_USER_HOME" "$SNAPSHOT_DIR" <<'USER'
+# Immich >= v4 ships its own native addon instead of Sharp.
+if [[ -d "$RUN_USER_HOME/app/node_modules/@immich/native-core" ]]; then
+    verify_script=verify-native-core.mjs
+else
+    verify_script=verify-native-media.js
+fi
+runuser -u "$RUN_USER" -- bash -s -- "$RUN_USER_HOME" "$SNAPSHOT_DIR/tests/$verify_script" <<'USER'
 set -euo pipefail
 run_user_home="$1"
-snapshot_dir="$2"
 export NVM_DIR="$run_user_home/.nvm"
 . "$NVM_DIR/nvm.sh"
 cd "$run_user_home/app"
-IMMICH_APP_DIR="$run_user_home/app" node "$snapshot_dir/tests/verify-native-media.js"
+IMMICH_APP_DIR="$run_user_home/app" node "$2"
 USER
 
 for _ in $(seq 1 120); do
