@@ -77,7 +77,7 @@ nano .env
 Use this configuration for the layout above:
 
 ```dotenv
-REPO_TAG=v3.3.3
+REPO_TAG=v4.0.1
 INSTALL_DIR=/home/immich
 UPLOAD_DIR=/mnt/photos
 isCUDA=false
